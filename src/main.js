@@ -1,0 +1,469 @@
+import { startCapture } from "./audio/capture.js";
+import { nextInterval, chooseMode } from "./engine/scheduler.js";
+import { computeShares } from "./core/shares.js";
+import { orderByFirstSpeech, relabel } from "./core/order.js";
+import { alignLabels } from "./core/align.js";
+import { analyze } from "./core/interruptions.js";
+import { bucketize } from "./core/timeline.js";
+import { listSessions, saveSession } from "./core/store.js";
+import { donutSvg } from "./ui/chart.js";
+import { stackedAreaSvg } from "./ui/timeline.js";
+import { initWakeLock } from "./ui/wakelock.js";
+
+const WINDOW_SEC = 600;
+const OVERLAP_SEC = 60;
+const BUCKET_SEC = 30;
+const WASM_BASE = new URL("public/wasm/", document.baseURI).href;
+
+const $ = (id) => document.getElementById(id);
+const css = getComputedStyle(document.documentElement);
+const COLORS = [0, 1, 2, 3, 4].map((i) => css.getPropertyValue(`--spk${i}`).trim());
+const SILENCE_COLOR = css.getPropertyValue("--silence").trim();
+
+let k = 2;
+let session = null;
+const wakeLock = initWakeLock((status) => {
+  $("wakelock-banner").classList.toggle(
+    "show",
+    status === "unsupported" || status === "failed",
+  );
+});
+
+function showScreen(name) {
+  for (const s of document.querySelectorAll("section")) {
+    s.classList.toggle("active", s.id === `screen-${name}`);
+  }
+}
+
+function fmtTime(sec) {
+  sec = Math.max(0, Math.round(sec));
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = sec % 60;
+  return h > 0
+    ? `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`
+    : `${m}:${String(s).padStart(2, "0")}`;
+}
+
+/* ---------- setup screen ---------- */
+
+$("k-minus").onclick = () => setK(k - 1);
+$("k-plus").onclick = () => setK(k + 1);
+function setK(v) {
+  k = Math.min(5, Math.max(2, v));
+  $("k-value").textContent = k;
+}
+
+$("start").onclick = async () => {
+  $("setup-status").textContent = "requesting microphone...";
+  try {
+    await startSession();
+    showScreen("live");
+  } catch (err) {
+    $("setup-status").textContent = `could not start: ${err.message}`;
+  }
+};
+
+$("show-sessions").onclick = (e) => {
+  e.preventDefault();
+  renderSessionList();
+  showScreen("sessions");
+};
+
+/* ---------- live session ---------- */
+
+async function startSession() {
+  const worker = new Worker(new URL("engine/diarize-worker.js", import.meta.url));
+  const s = {
+    id: `s${Date.now()}`,
+    k,
+    worker,
+    capture: null,
+    ready: false,
+    ending: false,
+    paused: false,
+    elapsedSec: 0, // recording time, paused time excluded
+    lastTick: performance.now(),
+    runTimer: null,
+    runInFlight: false,
+    lastRunMs: 0,
+    freezeSec: 0,
+    segments: [],
+    stats: null, // {shares, counts, buckets, currentSpeaker, atSec}
+    updatedAt: null,
+    view: "donut",
+  };
+  session = s;
+
+  worker.onmessage = (e) => onWorkerMessage(s, e.data);
+  worker.postMessage({ type: "init", k, wasmBase: WASM_BASE });
+
+  // capture must start inside this user-gesture call chain (iOS)
+  s.capture = await startCapture((pcm) => {
+    if (!s.ending) worker.postMessage({ type: "audio", pcm }, [pcm.buffer]);
+  });
+
+  wakeLock.enable();
+  s.ticker = setInterval(() => tick(s), 1000);
+  $("live-status").textContent = "loading diarization engine...";
+  $("toggle-view").textContent = "Timeline";
+  $("live-timeline").hidden = true;
+  $("donut-svg").parentElement.style.display = "";
+  renderLive(s);
+}
+
+function tick(s) {
+  const now = performance.now();
+  if (!s.paused && !s.ending) s.elapsedSec += (now - s.lastTick) / 1000;
+  s.lastTick = now;
+  $("elapsed").textContent = fmtTime(s.elapsedSec);
+  if (s.updatedAt !== null && s.stats) {
+    const ago = Math.round((now - s.updatedAt) / 1000);
+    $("live-status").textContent = `updated ${ago}s ago`;
+  }
+}
+
+function scheduleRun(s, delaySec) {
+  clearTimeout(s.runTimer);
+  const wait = delaySec ?? nextInterval(s.lastRunMs / 1000);
+  s.runTimer = setTimeout(() => requestRun(s), wait * 1000);
+}
+
+function requestRun(s) {
+  if (s.runInFlight || s.paused) return;
+  s.runInFlight = true;
+  const mode = chooseMode(s.elapsedSec, s.lastRunMs / 1000);
+  if (mode === "full") {
+    s.worker.postMessage({ type: "run", fromSec: 0 });
+  } else {
+    const fromSec = Math.max(
+      s.freezeSec,
+      s.elapsedSec - WINDOW_SEC - OVERLAP_SEC,
+    );
+    s.pendingWindow = { fromSec };
+    s.worker.postMessage({ type: "run", fromSec });
+  }
+  s.pendingMode = mode;
+}
+
+function onWorkerMessage(s, msg) {
+  if (msg.type === "ready") {
+    s.ready = true;
+    $("live-status").textContent = "listening... first update in ~10s";
+    scheduleRun(s, 10);
+  } else if (msg.type === "segments") {
+    s.runInFlight = false;
+    s.lastRunMs = msg.runMs;
+    integrateSegments(s, msg);
+    updateStats(s, msg.totalSec);
+    renderLive(s);
+    if (s.ending) {
+      finishSession(s);
+    } else {
+      scheduleRun(s);
+    }
+  } else if (msg.type === "error") {
+    s.runInFlight = false;
+    $("live-status").textContent = `engine error: ${msg.message}`;
+    if (s.ending) finishSession(s);
+    else scheduleRun(s);
+  }
+}
+
+function integrateSegments(s, msg) {
+  if (s.pendingMode !== "window") {
+    s.segments = relabel(msg.segments, orderByFirstSpeech(msg.segments));
+    return;
+  }
+  const cut = msg.fromSec;
+  // evidence region = everything the old result and the fresh window share
+  const map = alignLabels(s.segments, msg.segments, cut, msg.totalSec);
+  const fresh = relabel(msg.segments, map);
+  const kept = s.segments
+    .filter((seg) => seg.start < cut)
+    .map((seg) => (seg.end > cut ? { ...seg, end: cut } : seg));
+  s.segments = [...kept, ...fresh];
+  s.freezeSec = cut;
+  // audio older than the next possible window start is never needed again
+  s.worker.postMessage({
+    type: "dropBefore",
+    sec: Math.max(0, msg.totalSec - WINDOW_SEC - OVERLAP_SEC - 5),
+  });
+}
+
+function updateStats(s, analyzedSec) {
+  const { counts, segments } = analyze(s.segments);
+  const shares = computeShares(segments, analyzedSec);
+  const buckets = bucketize(segments, analyzedSec, BUCKET_SEC);
+  let currentSpeaker = null;
+  for (const seg of segments) {
+    if (seg.end >= analyzedSec - 2) {
+      if (currentSpeaker === null || seg.end > currentSpeaker.end) {
+        currentSpeaker = seg;
+      }
+    }
+  }
+  s.stats = {
+    shares,
+    counts,
+    buckets,
+    atSec: analyzedSec,
+    currentSpeaker: currentSpeaker ? currentSpeaker.speaker : null,
+  };
+  s.updatedAt = performance.now();
+}
+
+function speakerIds(s) {
+  const ids = new Set(s.segments.map((seg) => seg.speaker));
+  for (let i = 0; i < Math.max(s.k, ids.size); i++) ids.add(i);
+  return [...ids].sort((a, b) => a - b).slice(0, 8);
+}
+
+function donutSlices(stats, ids) {
+  const per = stats ? stats.shares.perSpeaker : {};
+  const silence = stats ? stats.shares.silenceSec : 1;
+  const denom =
+    ids.reduce((sum, id) => sum + (per[id] || 0), 0) + silence || 1;
+  const slices = ids.map((id) => ({
+    frac: (per[id] || 0) / denom,
+    color: COLORS[id % COLORS.length],
+  }));
+  slices.push({ frac: silence / denom, color: SILENCE_COLOR });
+  return slices;
+}
+
+function legendHtml(stats, ids, names = {}) {
+  const per = stats ? stats.shares.perSpeaker : {};
+  const silence = stats ? stats.shares.silenceSec : 0;
+  const denom = ids.reduce((sum, id) => sum + (per[id] || 0), 0) + silence || 1;
+  return ids
+    .map((id) => {
+      const sec = per[id] || 0;
+      const pct = Math.round((sec / denom) * 100);
+      const ints = stats ? stats.counts[id] || 0 : 0;
+      const speaking = stats && stats.currentSpeaker === id ? " speaking" : "";
+      const name = names[id] || `Speaker ${id + 1}`;
+      return (
+        `<div class="item${speaking}">` +
+        `<span class="dot" style="background:${COLORS[id % COLORS.length]}"></span>` +
+        `<span>${name}</span><span>${pct}%</span>` +
+        `<span>${fmtTime(sec)}</span>` +
+        `<span class="ints">${ints} int</span></div>`
+      );
+    })
+    .join("");
+}
+
+function renderLive(s) {
+  const ids = speakerIds(s);
+  $("donut-svg").innerHTML = donutSvg({ slices: donutSlices(s.stats, ids) });
+  $("live-legend").innerHTML = legendHtml(s.stats, ids);
+  if (s.view === "timeline" && s.stats) {
+    $("live-timeline").innerHTML = stackedAreaSvg({
+      buckets: s.stats.buckets,
+      speakerIds: ids,
+      colors: COLORS,
+      silenceColor: SILENCE_COLOR,
+      bucketSec: BUCKET_SEC,
+    });
+  }
+}
+
+$("center-tap").onclick = () => {
+  if (!session || session.ending) return;
+  session.paused = !session.paused;
+  session.capture.setPaused(session.paused);
+  $("pause-glyph").textContent = session.paused ? "paused - tap to resume" : "listening";
+  if (session.paused) clearTimeout(session.runTimer);
+  else scheduleRun(session, 5);
+};
+
+$("toggle-view").onclick = () => {
+  if (!session) return;
+  session.view = session.view === "donut" ? "timeline" : "donut";
+  const timelineMode = session.view === "timeline";
+  $("live-timeline").hidden = !timelineMode;
+  $("live-donut").style.display = timelineMode ? "none" : "";
+  $("toggle-view").textContent = timelineMode ? "Donut" : "Timeline";
+  renderLive(session);
+};
+
+$("end-session").onclick = async () => {
+  const s = session;
+  if (!s || s.ending) return;
+  s.ending = true;
+  clearTimeout(s.runTimer);
+  clearInterval(s.ticker);
+  $("live-status").textContent = "finalizing...";
+  await s.capture.stop();
+  wakeLock.disable();
+  if (s.ready) {
+    // one last run over everything still in the store
+    s.pendingMode = s.freezeSec > 0 ? "window" : "full";
+    s.worker.postMessage({
+      type: "run",
+      fromSec: s.pendingMode === "window" ? s.freezeSec : 0,
+    });
+  } else {
+    finishSession(s);
+  }
+};
+
+/* ---------- summary ---------- */
+
+function finishSession(s) {
+  s.worker.postMessage({ type: "reset" });
+  s.worker.terminate();
+  const record = buildRecord(s);
+  saveSession(record);
+  session = null;
+  openSummary(record, "Session summary");
+  showScreen("summary");
+}
+
+function buildRecord(s) {
+  const ids = speakerIds(s);
+  const stats = s.stats;
+  const per = stats ? stats.shares.perSpeaker : {};
+  const silence = stats ? stats.shares.silenceSec : 0;
+  const denom = ids.reduce((sum, id) => sum + (per[id] || 0), 0) + silence || 1;
+  return {
+    id: s.id,
+    k: s.k,
+    durationSec: Math.round(s.elapsedSec),
+    silenceSec: Math.round(silence),
+    speakers: ids.map((id) => ({
+      id,
+      name: `Speaker ${id + 1}`,
+      seconds: Math.round(per[id] || 0),
+      percent: Math.round(((per[id] || 0) / denom) * 100),
+      interruptions: stats ? stats.counts[id] || 0 : 0,
+    })),
+    buckets: stats ? stats.buckets : [],
+  };
+}
+
+function openSummary(record, title) {
+  $("summary-title").textContent = title;
+  const ids = record.speakers.map((sp) => sp.id);
+  const denom =
+    record.speakers.reduce((sum, sp) => sum + sp.seconds, 0) +
+      record.silenceSec || 1;
+  const slices = record.speakers.map((sp) => ({
+    frac: sp.seconds / denom,
+    color: COLORS[sp.id % COLORS.length],
+  }));
+  slices.push({ frac: record.silenceSec / denom, color: SILENCE_COLOR });
+  $("summary-donut").innerHTML = donutSvg({ slices });
+  $("summary-timeline").innerHTML = record.buckets.length
+    ? stackedAreaSvg({
+        buckets: record.buckets,
+        speakerIds: ids,
+        colors: COLORS,
+        silenceColor: SILENCE_COLOR,
+        bucketSec: BUCKET_SEC,
+      })
+    : "";
+
+  $("summary-legend").innerHTML = record.speakers
+    .map(
+      (sp) =>
+        `<div class="item">` +
+        `<span class="dot" style="background:${COLORS[sp.id % COLORS.length]}"></span>` +
+        `<input class="name-input" data-id="${sp.id}" value="${escapeHtml(sp.name)}">` +
+        `<span>${sp.percent}%</span>` +
+        `<span>${fmtTime(sp.seconds)}</span>` +
+        `<span class="ints">${sp.interruptions} int</span></div>`,
+    )
+    .join("");
+  for (const input of document.querySelectorAll("#summary-legend .name-input")) {
+    input.oninput = () => {
+      const sp = record.speakers.find(
+        (x) => x.id === Number(input.dataset.id),
+      );
+      sp.name = input.value;
+      saveSession(record);
+    };
+  }
+
+  $("export-json").onclick = () =>
+    download(
+      `talktime-${record.id}.json`,
+      JSON.stringify(record, null, 2),
+      "application/json",
+    );
+  $("export-csv").onclick = () => {
+    const rows = [["speaker", "name", "seconds", "percent", "interruptions"]];
+    for (const sp of record.speakers) {
+      rows.push([sp.id + 1, sp.name, sp.seconds, sp.percent, sp.interruptions]);
+    }
+    rows.push(["silence", "", record.silenceSec, "", ""]);
+    const csv = rows
+      .map((r) => r.map((v) => `"${String(v).replaceAll('"', '""')}"`).join(","))
+      .join("\n");
+    download(`talktime-${record.id}.csv`, csv, "text/csv");
+  };
+}
+
+function download(filename, text, mime) {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([text], { type: mime }));
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(a.href);
+}
+
+function escapeHtml(s) {
+  return s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll('"', "&quot;");
+}
+
+$("new-session").onclick = () => showScreen("setup");
+$("summary-to-sessions").onclick = () => {
+  renderSessionList();
+  showScreen("sessions");
+};
+
+/* ---------- sessions ---------- */
+
+function renderSessionList() {
+  const sessions = listSessions();
+  $("session-list").innerHTML = sessions.length
+    ? sessions
+        .map((rec) => {
+          const total =
+            rec.speakers.reduce((sum, sp) => sum + sp.seconds, 0) +
+              rec.silenceSec || 1;
+          const bars = rec.speakers
+            .map(
+              (sp) =>
+                `<div style="width:${(sp.seconds / total) * 100}%;` +
+                `background:${COLORS[sp.id % COLORS.length]}"></div>`,
+            )
+            .join("");
+          const names = rec.speakers.map((sp) => sp.name).join(", ");
+          return (
+            `<div class="session-item" data-id="${rec.id}">` +
+            `<div class="row spread"><span>${escapeHtml(names)}</span>` +
+            `<span>${fmtTime(rec.durationSec)}</span></div>` +
+            `<div class="when">${new Date(rec.savedAt).toLocaleString()}</div>` +
+            `<div class="bars">${bars}<div style="flex:1;background:var(--silence)"></div></div>` +
+            `</div>`
+          );
+        })
+        .join("")
+    : "<p>No sessions yet.</p>";
+  for (const el of document.querySelectorAll(".session-item")) {
+    el.onclick = () => {
+      const rec = listSessions().find((r) => r.id === el.dataset.id);
+      if (rec) {
+        openSummary(rec, new Date(rec.savedAt).toLocaleString());
+        showScreen("summary");
+      }
+    };
+  }
+}
+
+$("sessions-back").onclick = () => showScreen("setup");
+
+// service worker registration lives in index.html so COOP/COEP injection
+// happens before any WASM loading
