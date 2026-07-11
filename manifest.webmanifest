@@ -1,0 +1,17 @@
+{
+  "name": "talktime",
+  "short_name": "talktime",
+  "description": "Live speaker talk-time share for conversations, fully on-device",
+  "start_url": ".",
+  "display": "standalone",
+  "background_color": "#14161a",
+  "theme_color": "#14161a",
+  "icons": [
+    {
+      "src": "icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}
