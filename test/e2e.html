@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>talktime e2e</title>
+<style>
+  body { font-family: monospace; background: #14161a; color: #e8eaed; padding: 16px; }
+  .pass { color: #009e73; }
+  .fail { color: #d55e00; }
+</style>
+</head>
+<body>
+<h1>talktime e2e: real engine on the two-speakers fixture</h1>
+<p>Serve from the repo root (bun serve.js) and open /test/e2e.html.
+Requires public/wasm to be populated (scripts/fetch-wasm.sh).</p>
+<pre id="log">starting...</pre>
+<script type="module">
+import { computeShares } from "../src/core/shares.js";
+import { orderByFirstSpeech, relabel } from "../src/core/order.js";
+
+// Ground truth from scripts/make-fixture.sh
+const TRUTH = {
+  A: 25.5, // first voice heard -> stable id 0
+  B: 29.0,
+  durationSec: 60,
+};
+const TOLERANCE_SEC = 6; // diarization boundaries are fuzzy; +-6s per speaker
+
+const log = (line, cls) => {
+  const el = document.getElementById("log");
+  el.innerHTML += cls ? `\n<span class="${cls}">${line}</span>` : `\n${line}`;
+};
+
+async function loadFixturePcm() {
+  const resp = await fetch("fixtures/two-speakers.wav");
+  if (!resp.ok) throw new Error(`fixture fetch failed: ${resp.status}`);
+  const buf = await resp.arrayBuffer();
+  const view = new DataView(buf);
+  // minimal RIFF walk to the data chunk (fixture is PCM16 mono 16k)
+  let off = 12;
+  while (off < buf.byteLength) {
+    const id = String.fromCharCode(
+      view.getUint8(off), view.getUint8(off + 1),
+      view.getUint8(off + 2), view.getUint8(off + 3),
+    );
+    const size = view.getUint32(off + 4, true);
+    if (id === "data") return new Int16Array(buf, off + 8, size / 2);
+    off += 8 + size + (size % 2);
+  }
+  throw new Error("no data chunk in wav");
+}
+
+async function main() {
+  const pcm = await loadFixturePcm();
+  log(`fixture: ${pcm.length} samples (${(pcm.length / 16000).toFixed(1)}s)`);
+
+  const worker = new Worker("../src/engine/diarize-worker.js");
+  const wasmBase = new URL("../public/wasm/", location.href).href;
+  const t0 = performance.now();
+
+  const result = await new Promise((resolve, reject) => {
+    worker.onmessage = (e) => {
+      const m = e.data;
+      if (m.type === "ready") {
+        log(`engine ready in ${((performance.now() - t0) / 1000).toFixed(1)}s ` +
+            `(sampleRate ${m.sampleRate})`);
+        // feed in 1s chunks like the live path does
+        for (let i = 0; i < pcm.length; i += 16000) {
+          const chunk = pcm.slice(i, i + 16000);
+          worker.postMessage({ type: "audio", pcm: chunk }, [chunk.buffer]);
+        }
+        log("running diarization...");
+        worker.postMessage({ type: "run", fromSec: 0 });
+      } else if (m.type === "segments") {
+        resolve(m);
+      } else if (m.type === "error") {
+        reject(new Error(m.message));
+      }
+    };
+    worker.onerror = (e) => reject(new Error(e.message));
+    worker.postMessage({ type: "init", k: 2, wasmBase });
+  });
+
+  const rtf = result.runMs / 1000 / TRUTH.durationSec;
+  log(`run took ${(result.runMs / 1000).toFixed(1)}s (RTF ${rtf.toFixed(2)})`);
+  const segments = relabel(result.segments, orderByFirstSpeech(result.segments));
+  for (const s of segments) {
+    log(`  ${s.start.toFixed(1)} - ${s.end.toFixed(1)}  speaker ${s.speaker}`);
+  }
+
+  const shares = computeShares(segments, TRUTH.durationSec);
+  const speakers = Object.keys(shares.perSpeaker);
+  let ok = true;
+  const check = (name, cond, detail) => {
+    log(`${cond ? "PASS" : "FAIL"}  ${name}  ${detail}`, cond ? "pass" : "fail");
+    ok = ok && cond;
+  };
+  check("two speakers found", speakers.length === 2, `got ${speakers.length}`);
+  const a = shares.perSpeaker[0] || 0;
+  const b = shares.perSpeaker[1] || 0;
+  check("speaker A share", Math.abs(a - TRUTH.A) <= TOLERANCE_SEC,
+    `${a.toFixed(1)}s vs truth ${TRUTH.A}s (tol ${TOLERANCE_SEC}s)`);
+  check("speaker B share", Math.abs(b - TRUTH.B) <= TOLERANCE_SEC,
+    `${b.toFixed(1)}s vs truth ${TRUTH.B}s (tol ${TOLERANCE_SEC}s)`);
+  check("B talks more than A", b > a, `${b.toFixed(1)} > ${a.toFixed(1)}`);
+  if (performance.memory) {
+    log(`js heap: ${(performance.memory.usedJSHeapSize / 1048576).toFixed(0)} MB`);
+  }
+  log(ok ? "\nE2E PASS" : "\nE2E FAIL", ok ? "pass" : "fail");
+  document.title = ok ? "PASS talktime e2e" : "FAIL talktime e2e";
+  worker.terminate();
+}
+
+main().catch((err) => {
+  log(`E2E FAIL: ${err.message}`, "fail");
+  document.title = "FAIL talktime e2e";
+});
+</script>
+</body>
+</html>
