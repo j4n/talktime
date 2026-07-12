@@ -15,15 +15,20 @@ export function stackedAreaSvg({
   if (buckets.length === 0) {
     return `<svg viewBox="0 0 ${width} ${height}" xmlns="http://www.w3.org/2000/svg"></svg>`;
   }
+  // a single bucket would collapse every polygon to a zero-area line;
+  // duplicate it so short sessions render as flat full-width bands
+  if (buckets.length === 1) buckets = [buckets[0], buckets[0]];
   const n = buckets.length;
-  const xAt = (i) => (n === 1 ? width / 2 : (i / (n - 1)) * width);
+  const xAt = (i) => (i / (n - 1)) * width;
 
   // fractions[i] = per-speaker share of bucket i, stack-scaled to <= 1
   const fractions = buckets.map((b) => {
     let sum = 0;
     const f = {};
+    // dur is absent in sessions stored before it existed; fall back
+    const dur = b.dur ?? bucketSec;
     for (const id of speakerIds) {
-      f[id] = (b.speakers[id] || 0) / bucketSec;
+      f[id] = (b.speakers[id] || 0) / dur;
       sum += f[id];
     }
     if (sum > 1) {

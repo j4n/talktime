@@ -3,7 +3,10 @@ export function bucketize(segments, totalSec, bucketSec = 30) {
   const n = Math.max(1, Math.ceil(totalSec / bucketSec));
   const buckets = [];
   for (let i = 0; i < n; i++) {
-    buckets.push({ start: i * bucketSec, speakers: {} });
+    // the last bucket of a session is usually partial; record its real
+    // duration so the chart normalizes against it, not the full bucketSec
+    const dur = Math.min(bucketSec, Math.max(0, totalSec - i * bucketSec)) || bucketSec;
+    buckets.push({ start: i * bucketSec, dur, speakers: {} });
   }
   for (const s of segments) {
     const first = Math.max(0, Math.floor(s.start / bucketSec));

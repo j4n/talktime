@@ -30,6 +30,17 @@ test("last partial bucket is included", () => {
   expect(buckets[2].speakers[0]).toBeCloseTo(5);
 });
 
+test("buckets carry their real duration", () => {
+  const buckets = bucketize([], 70, 30);
+  expect(buckets.map((b) => b.dur)).toEqual([30, 30, 10]);
+});
+
+test("zero-length session still gets a usable bucket duration", () => {
+  const buckets = bucketize([], 0, 30);
+  expect(buckets.length).toBe(1);
+  expect(buckets[0].dur).toBe(30);
+});
+
 test("mergeTimeline keeps frozen prefix buckets intact", () => {
   const prefix = [
     { start: 0, speakers: { 0: 20, 1: 5 } },
