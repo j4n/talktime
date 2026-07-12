@@ -7,7 +7,10 @@
 // that needs crossOriginIsolated, and GitHub Pages cannot send custom
 // headers. index.html reloads once after the first install so the page
 // starts controlled and isolated.
-const VERSION = "v1";
+// "dev" is replaced with the commit SHA by the deploy workflow; without
+// that stamp the cache-first strategy would serve the first-ever deploy
+// to returning clients indefinitely.
+const VERSION = "dev";
 const CACHE = `talktime-${VERSION}`;
 
 const SHELL = [

@@ -36,6 +36,15 @@ jobs:
           path: /tmp/sherpa-onnx-wasm-simd-v1.13.4-speaker-diarization.tar.bz2
           key: sherpa-wasm-v1.13.4
       - run: ./scripts/fetch-wasm.sh
+      - name: Stamp service worker cache version
+        # sw.js is cache-first, so an unchanged VERSION would pin clients
+        # to the first deploy forever; a per-commit version makes the new
+        # worker byte-different, triggering install + old-cache cleanup
+        run: |
+          sed -i "s/const VERSION = \"dev\"/const VERSION = \"${GITHUB_SHA::12}\"/" sw.js
+          grep -Fq "const VERSION = \"${GITHUB_SHA::12}\"" sw.js
+      - name: Drop local-only debugging artifacts
+        run: rm -f public/wasm/*.pretty.js
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:
