@@ -124,7 +124,23 @@
     cursor: pointer;
   }
   .session-item .when { color: var(--text-dim); font-size: 0.8rem; }
-  .bars { display: flex; height: 8px; border-radius: 4px; overflow: hidden; margin-top: 6px; }
+  .bars { display: flex; height: 22px; border-radius: 6px; overflow: hidden; margin-top: 6px; }
+  .bars > div {
+    display: flex; align-items: center;
+    padding: 0 6px;
+    font-size: 0.75rem;
+    white-space: nowrap; overflow: hidden;
+    min-width: 0;
+  }
+  #summary-donut { max-width: 240px; }
+  .donut-center {
+    position: absolute;
+    top: 50%; left: 50%;
+    transform: translate(-50%, -50%);
+    text-align: center;
+  }
+  .donut-center .big { font-size: 1.4rem; font-variant-numeric: tabular-nums; }
+  .donut-center .dim { color: var(--text-dim); font-size: 0.8rem; }
   a { color: var(--accent); }
   footer { margin-top: 24px; font-size: 0.75rem; color: var(--text-dim); }
 </style>
@@ -175,10 +191,6 @@
   <div class="donut-wrap" id="summary-donut"></div>
   <div id="summary-timeline"></div>
   <div class="legend" id="summary-legend"></div>
-  <div class="row" style="margin-top:12px">
-    <button id="export-json">Export JSON</button>
-    <button id="export-csv">Export CSV</button>
-  </div>
   <div class="row" style="margin-top:12px">
     <button id="new-session" class="primary">New session</button>
     <button id="summary-to-sessions">Past sessions</button>

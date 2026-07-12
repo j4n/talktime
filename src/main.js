@@ -403,7 +403,10 @@ function openSummary(record, title) {
     color: COLORS[sp.id % COLORS.length],
   }));
   slices.push({ frac: record.silenceSec / denom, color: SILENCE_COLOR });
-  $("summary-donut").innerHTML = donutSvg({ slices });
+  $("summary-donut").innerHTML =
+    donutSvg({ slices }) +
+    `<div class="donut-center"><div class="big">${fmtTime(record.durationSec)}</div>` +
+    `<div class="dim">total</div></div>`;
   $("summary-timeline").innerHTML = record.buckets.length
     ? stackedAreaSvg({
         buckets: record.buckets,
@@ -435,35 +438,18 @@ function openSummary(record, title) {
     };
   }
 
-  $("export-json").onclick = () =>
-    download(
-      `talktime-${record.id}.json`,
-      JSON.stringify(record, null, 2),
-      "application/json",
-    );
-  $("export-csv").onclick = () => {
-    const rows = [["speaker", "name", "seconds", "percent", "interruptions"]];
-    for (const sp of record.speakers) {
-      rows.push([sp.id + 1, sp.name, sp.seconds, sp.percent, sp.interruptions]);
-    }
-    rows.push(["silence", "", record.silenceSec, "", ""]);
-    const csv = rows
-      .map((r) => r.map((v) => `"${String(v).replaceAll('"', '""')}"`).join(","))
-      .join("\n");
-    download(`talktime-${record.id}.csv`, csv, "text/csv");
-  };
-}
-
-function download(filename, text, mime) {
-  const a = document.createElement("a");
-  a.href = URL.createObjectURL(new Blob([text], { type: mime }));
-  a.download = filename;
-  a.click();
-  URL.revokeObjectURL(a.href);
 }
 
 function escapeHtml(s) {
   return s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll('"', "&quot;");
+}
+
+// readable text color for a #rrggbb background
+function textOn(hex) {
+  const r = parseInt(hex.slice(1, 3), 16);
+  const g = parseInt(hex.slice(3, 5), 16);
+  const b = parseInt(hex.slice(5, 7), 16);
+  return r * 0.299 + g * 0.587 + b * 0.114 > 150 ? "#10131a" : "#fff";
 }
 
 $("new-session").onclick = () => showScreen("setup");
@@ -483,18 +469,20 @@ function renderSessionList() {
             rec.speakers.reduce((sum, sp) => sum + sp.seconds, 0) +
               rec.silenceSec || 1;
           const bars = rec.speakers
-            .map(
-              (sp) =>
+            .map((sp) => {
+              const color = COLORS[sp.id % COLORS.length];
+              return (
                 `<div style="width:${(sp.seconds / total) * 100}%;` +
-                `background:${COLORS[sp.id % COLORS.length]}"></div>`,
-            )
+                `background:${color};color:${textOn(color)}">` +
+                `${escapeHtml(sp.name)}</div>`
+              );
+            })
             .join("");
-          const names = rec.speakers.map((sp) => sp.name).join(", ");
           return (
             `<div class="session-item" data-id="${rec.id}">` +
-            `<div class="row spread"><span>${escapeHtml(names)}</span>` +
+            `<div class="row spread">` +
+            `<span class="when">${new Date(rec.savedAt).toLocaleString()}</span>` +
             `<span>${fmtTime(rec.durationSec)}</span></div>` +
-            `<div class="when">${new Date(rec.savedAt).toLocaleString()}</div>` +
             `<div class="bars">${bars}<div style="flex:1;background:var(--silence)"></div></div>` +
             `</div>`
           );
