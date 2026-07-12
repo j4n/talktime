@@ -8,6 +8,8 @@ Everything runs on the device: audio is processed locally in a Web
 Worker and discarded when the session ends. Nothing is uploaded, there
 is no backend.
 
+**Try it: <https://j4n.github.io/talktime/>**
+
 ## Features
 
 - Live donut chart of per-speaker talk time, with a muted arc for

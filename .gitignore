@@ -2,3 +2,7 @@ public/wasm/
 node_modules/
 *.tar.bz2
 .DS_Store
+
+# internal working docs, kept local only
+doc/
+CLAUDE.md
