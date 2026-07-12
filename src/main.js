@@ -21,7 +21,20 @@ const COLORS = [0, 1, 2, 3, 4].map((i) => css.getPropertyValue(`--spk${i}`).trim
 const SILENCE_COLOR = css.getPropertyValue("--silence").trim();
 
 let k = 2;
+let threads = Math.min(4, navigator.hardwareConcurrency || 2);
 let session = null;
+
+// hydrate threads from localStorage; the dropdown offers 1..8, so clamp
+try {
+  const stored = parseInt(localStorage.getItem("talktime.threads"), 10);
+  if (stored >= 1 && stored <= 8) threads = stored;
+} catch {}
+const threadsSel = $("threads");
+threadsSel.value = String(threads);
+threadsSel.onchange = () => {
+  threads = parseInt(threadsSel.value, 10) || 1;
+  try { localStorage.setItem("talktime.threads", String(threads)); } catch {}
+};
 const wakeLock = initWakeLock((status) => {
   $("wakelock-banner").classList.toggle(
     "show",
@@ -106,6 +119,8 @@ async function startSession() {
   const s = {
     id: `s${Date.now()}`,
     k,
+    threads,
+    currentThreads: threads,
     worker,
     capture: null,
     ready: false,
@@ -116,16 +131,35 @@ async function startSession() {
     runTimer: null,
     runInFlight: false,
     lastRunMs: 0,
+    lastRunAnalyzedSec: 0, // audio-seconds covered by the last run (for RTF)
     freezeSec: 0,
     segments: [],
     stats: null, // {shares, counts, buckets, currentSpeaker, atSec}
     updatedAt: null,
     view: "donut",
+    // finalize state
+    finalizeStartMs: 0,
+    finalizeEstimateMs: 0,
+    finalizeTicker: null,
+    reinitPending: false,
+    // TEMP metrics for thread/RTF tuning
+    metrics: {
+      device: {
+        hardwareConcurrency: navigator.hardwareConcurrency || null,
+        userAgent: navigator.userAgent,
+      },
+      threadsLive: threads,
+      threadsFinalize: null,
+      reinitMs: null,
+      finalizeEstimateMs: null,
+      finalizeActualMs: null,
+      runs: [],
+    },
   };
   session = s;
 
   worker.onmessage = (e) => onWorkerMessage(s, e.data);
-  worker.postMessage({ type: "init", k, wasmBase: WASM_BASE });
+  worker.postMessage({ type: "init", k, threads, wasmBase: WASM_BASE });
 
   // capture must start inside this user-gesture call chain (iOS)
   s.capture = await startCapture((pcm) => {
@@ -196,16 +230,38 @@ function onWorkerMessage(s, msg) {
           ` of ${Math.round(msg.total / 1048576)} MB`;
   } else if (msg.type === "ready") {
     s.ready = true;
+    if (s.reinitPending) {
+      // finalize path: reinit finished, kick off the last full run
+      s.reinitPending = false;
+      s.metrics.reinitMs = msg.reinitMs ?? null;
+      s.currentThreads = s.metrics.threadsFinalize;
+      s.pendingMode = s.freezeSec > 0 ? "window" : "full";
+      const fromSec = s.pendingMode === "window" ? s.freezeSec : 0;
+      s.runInFlight = true;
+      s.worker.postMessage({ type: "run", fromSec });
+      return;
+    }
     $("load-progress").hidden = true;
     $("live-status").textContent = "listening... first update in ~10s";
     scheduleRun(s, 10);
   } else if (msg.type === "segments") {
     s.runInFlight = false;
     s.lastRunMs = msg.runMs;
+    s.lastRunAnalyzedSec = Math.max(0.001, msg.totalSec - msg.fromSec);
+    s.metrics.runs.push({
+      atSec: Math.round(s.elapsedSec),
+      mode: s.pendingMode || "full",
+      fromSec: msg.fromSec,
+      totalSec: msg.totalSec,
+      runMs: msg.runMs,
+      threads: s.currentThreads,
+      ending: !!s.ending,
+    });
     integrateSegments(s, msg);
     updateStats(s, msg.totalSec);
     renderLive(s);
     if (s.ending) {
+      s.metrics.finalizeActualMs = Date.now() - s.finalizeStartMs;
       finishSession(s);
     } else {
       scheduleRun(s);
@@ -343,24 +399,86 @@ $("end-session").onclick = async () => {
   s.ending = true;
   clearTimeout(s.runTimer);
   clearInterval(s.ticker);
-  $("live-status").textContent = "finalizing...";
   await s.capture.stop();
   wakeLock.disable();
-  if (s.ready) {
-    // one last run over everything still in the store
+  if (!s.ready) {
+    finishSession(s);
+    return;
+  }
+
+  // decide final thread count: bump to hardware max if higher
+  const maxThreads = Math.max(
+    s.threads,
+    Math.min(8, navigator.hardwareConcurrency || s.threads),
+  );
+  s.metrics.threadsFinalize = maxThreads;
+
+  // estimate finalize duration from observed RTF, scaled by threads ratio
+  const audioSec = Math.max(s.elapsedSec, s.lastRunAnalyzedSec || 0);
+  const analyzedSec = s.lastRunAnalyzedSec || audioSec || 1;
+  const observedRtf = s.lastRunMs > 0 ? s.lastRunMs / (analyzedSec * 1000) : null;
+  const speedup = maxThreads / (s.currentThreads || s.threads || 1);
+  const estRunMs = observedRtf
+    ? (audioSec * observedRtf * 1000) / Math.max(1, speedup)
+    : null;
+  const REINIT_MS_GUESS = 2500;
+  const willReinit = maxThreads !== s.currentThreads;
+  const estTotalMs = estRunMs
+    ? estRunMs + (willReinit ? REINIT_MS_GUESS : 0)
+    : null;
+  s.metrics.finalizeEstimateMs = estTotalMs;
+  s.finalizeEstimateMs = estTotalMs || 0;
+  s.finalizeStartMs = Date.now();
+
+  // show a determinate bar if we have an ETA; otherwise indeterminate
+  const bar = $("load-progress");
+  bar.hidden = false;
+  if (estTotalMs) {
+    bar.max = 1;
+    bar.value = 0;
+  } else {
+    bar.removeAttribute("value"); // indeterminate
+  }
+
+  startFinalizeTicker(s);
+
+  if (willReinit) {
+    $("live-status").textContent = "finalizing... switching to max CPU";
+    s.reinitPending = true;
+    s.worker.postMessage({ type: "reinit", k: s.k, threads: maxThreads });
+  } else {
+    s.currentThreads = maxThreads;
     s.pendingMode = s.freezeSec > 0 ? "window" : "full";
+    s.runInFlight = true;
     s.worker.postMessage({
       type: "run",
       fromSec: s.pendingMode === "window" ? s.freezeSec : 0,
     });
-  } else {
-    finishSession(s);
   }
 };
+
+function startFinalizeTicker(s) {
+  clearInterval(s.finalizeTicker);
+  const bar = $("load-progress");
+  s.finalizeTicker = setInterval(() => {
+    const elapsed = Date.now() - s.finalizeStartMs;
+    if (s.finalizeEstimateMs > 0) {
+      const frac = Math.min(0.98, elapsed / s.finalizeEstimateMs);
+      bar.value = frac;
+      const remaining = Math.max(0, s.finalizeEstimateMs - elapsed);
+      $("live-status").textContent =
+        `finalizing (${s.metrics.threadsFinalize} threads)... ~${fmtTime(remaining / 1000)} remaining`;
+    } else {
+      $("live-status").textContent = "finalizing...";
+    }
+  }, 250);
+}
 
 /* ---------- summary ---------- */
 
 function finishSession(s) {
+  clearInterval(s.finalizeTicker);
+  $("load-progress").hidden = true;
   s.worker.postMessage({ type: "reset" });
   s.worker.terminate();
   const record = buildRecord(s);
@@ -389,6 +507,8 @@ function buildRecord(s) {
       interruptions: stats ? stats.counts[id] || 0 : 0,
     })),
     buckets: stats ? stats.buckets : [],
+    // TEMP metrics for thread/RTF tuning
+    metrics: s.metrics,
   };
 }
 

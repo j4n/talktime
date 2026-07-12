@@ -4,13 +4,16 @@
 // the main thread in tested ES modules. Audio never leaves this worker.
 //
 // Protocol (in):
-//   {type:"init", k, wasmBase}          load engine, k = expected speakers
+//   {type:"init", k, threads, wasmBase} load engine, k = expected speakers,
+//                                       threads = ONNX intra-op threads
+//   {type:"reinit", k, threads}         tear down and rebuild engine with
+//                                       new thread count (finalize bump)
 //   {type:"audio", pcm}                 Int16Array chunk @16k (transferred)
 //   {type:"run", fromSec, numClusters?} diarize [fromSec, now]
 //   {type:"dropBefore", sec}            free audio older than sec
 //   {type:"reset"}                      discard all audio
 // Protocol (out):
-//   {type:"ready", sampleRate}
+//   {type:"ready", sampleRate, reinitMs?}
 //   {type:"progress", loaded, total}    model .data download, bytes
 //   {type:"segments", segments, fromSec, totalSec, runMs}  absolute seconds
 //   {type:"error", message}
@@ -32,7 +35,9 @@ self.onmessage = function (e) {
   var m = e.data;
   try {
     if (m.type === "init") {
-      initEngine(m.k, m.wasmBase);
+      initEngine(m.k, m.threads || 1, m.wasmBase);
+    } else if (m.type === "reinit") {
+      reinitEngine(m.k, m.threads || 1);
     } else if (m.type === "audio") {
       audioChunks.push(m.pcm);
       storedSamples += m.pcm.length;
@@ -50,7 +55,17 @@ self.onmessage = function (e) {
   }
 };
 
-function initEngine(k, wasmBase) {
+function buildEngine(k, threads) {
+  return createOfflineSpeakerDiarization(self.Module, {
+    segmentation: { pyannote: { model: "./segmentation.onnx" }, numThreads: threads, debug: 0 },
+    embedding: { model: "./embedding.onnx", numThreads: threads, debug: 0 },
+    clustering: { numClusters: k, threshold: 0.5 },
+    minDurationOn: 0.3,
+    minDurationOff: 0.5,
+  });
+}
+
+function initEngine(k, threads, wasmBase) {
   self.Module = {
     locateFile: function (f) {
       return wasmBase + f;
@@ -69,13 +84,7 @@ function initEngine(k, wasmBase) {
     onRuntimeInitialized: function () {
       // re-fires when blocking pthread spawns re-enter run(); ignore
       if (engine) return;
-      engine = createOfflineSpeakerDiarization(self.Module, {
-        segmentation: { pyannote: { model: "./segmentation.onnx" }, debug: 0 },
-        embedding: { model: "./embedding.onnx", debug: 0 },
-        clustering: { numClusters: k, threshold: 0.5 },
-        minDurationOn: 0.3,
-        minDurationOff: 0.5,
-      });
+      engine = buildEngine(k, threads);
       postMessage({ type: "ready", sampleRate: engine.sampleRate });
     },
   };
@@ -83,6 +92,20 @@ function initEngine(k, wasmBase) {
     wasmBase + "sherpa-onnx-speaker-diarization.js",
     wasmBase + "sherpa-onnx-wasm-main-speaker-diarization.js",
   );
+}
+
+// Rebuild the engine with a new thread count. Runtime is already
+// initialized, so we skip importScripts and go straight to the factory.
+function reinitEngine(k, threads) {
+  var t0 = Date.now();
+  if (engine && engine.free) engine.free();
+  engine = null;
+  engine = buildEngine(k, threads);
+  postMessage({
+    type: "ready",
+    sampleRate: engine.sampleRate,
+    reinitMs: Date.now() - t0,
+  });
 }
 
 function runDiarization(fromSec, numClusters) {

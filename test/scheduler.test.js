@@ -10,8 +10,8 @@ test("interval clamps to minimum 10s", () => {
   expect(nextInterval(0)).toBe(10);
 });
 
-test("interval clamps to maximum 120s", () => {
-  expect(nextInterval(90)).toBe(120);
+test("interval clamps to maximum 60s", () => {
+  expect(nextInterval(90)).toBe(60);
 });
 
 test("full mode for short audio and fast runs", () => {
