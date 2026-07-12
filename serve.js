@@ -37,4 +37,7 @@ Bun.serve({
     });
   },
 });
-console.log(`talktime dev server on http://localhost:${port}`);
+// pid file so cleanup can `kill $(cat /tmp/talktime-serve.pid)` instead of
+// pkill -f, which matches its own command line
+await Bun.write("/tmp/talktime-serve.pid", String(process.pid));
+console.log(`talktime dev server on http://localhost:${port} (pid ${process.pid})`);

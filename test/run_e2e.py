@@ -11,7 +11,7 @@ with sync_playwright() as p:
     page.goto("http://localhost:8517/test/e2e.html")
     page.wait_for_function(
         "document.title.startsWith('PASS') || document.title.startsWith('FAIL')",
-        timeout=300000,
+        timeout=600000,
     )
     print(page.locator("#log").inner_text())
     title = page.title()

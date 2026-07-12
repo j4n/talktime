@@ -13,10 +13,17 @@
 //   {type:"ready", sampleRate}
 //   {type:"segments", segments, fromSec, totalSec, runMs}  absolute seconds
 //   {type:"error", message}
+//
+// NOTE: importScripts(glue) executes after this script parses, and the
+// emscripten glue defines top-level globals like `run`, `abort`, `err`,
+// `chunks`. Any top-level name here that collides is silently overwritten
+// (a "run" message then calls emscripten's run() instead of ours, which
+// re-enters runtime init and never answers). Keep all top-level names here
+// prefixed or unmistakably unique.
 
 var RATE = 16000;
 var engine = null;
-var chunks = [];
+var audioChunks = [];
 var droppedSamples = 0;
 var storedSamples = 0;
 
@@ -24,16 +31,16 @@ self.onmessage = function (e) {
   var m = e.data;
   try {
     if (m.type === "init") {
-      init(m.k, m.wasmBase);
+      initEngine(m.k, m.wasmBase);
     } else if (m.type === "audio") {
-      chunks.push(m.pcm);
+      audioChunks.push(m.pcm);
       storedSamples += m.pcm.length;
     } else if (m.type === "run") {
-      run(m.fromSec || 0, m.numClusters);
+      runDiarization(m.fromSec || 0, m.numClusters);
     } else if (m.type === "dropBefore") {
-      dropBefore(m.sec);
+      dropAudioBefore(m.sec);
     } else if (m.type === "reset") {
-      chunks = [];
+      audioChunks = [];
       droppedSamples = 0;
       storedSamples = 0;
     }
@@ -42,12 +49,19 @@ self.onmessage = function (e) {
   }
 };
 
-function init(k, wasmBase) {
+function initEngine(k, wasmBase) {
   self.Module = {
     locateFile: function (f) {
       return wasmBase + f;
     },
+    // Pthread workers are spawned from the "main script" URL. Inside a
+    // classic worker the emscripten glue falls back to self.location.href
+    // (this file), so the pthreads would load diarize-worker.js and never
+    // start, deadlocking engine init. Point them at the real glue script.
+    mainScriptUrlOrBlob: wasmBase + "sherpa-onnx-wasm-main-speaker-diarization.js",
     onRuntimeInitialized: function () {
+      // re-fires when blocking pthread spawns re-enter run(); ignore
+      if (engine) return;
       engine = createOfflineSpeakerDiarization(self.Module, {
         segmentation: { pyannote: { model: "./segmentation.onnx" }, debug: 0 },
         embedding: { model: "./embedding.onnx", debug: 0 },
@@ -64,7 +78,7 @@ function init(k, wasmBase) {
   );
 }
 
-function run(fromSec, numClusters) {
+function runDiarization(fromSec, numClusters) {
   if (!engine) {
     postMessage({ type: "error", message: "engine not ready" });
     return;
@@ -91,15 +105,15 @@ function run(fromSec, numClusters) {
   // Float32 only for the analyzed slice; the store stays Int16.
   var f32 = new Float32Array(n);
   var skip = fromSample - droppedSamples;
-  var out = 0;
-  for (var i = 0; i < chunks.length; i++) {
-    var c = chunks[i];
+  var out2 = 0;
+  for (var i = 0; i < audioChunks.length; i++) {
+    var c = audioChunks[i];
     if (skip >= c.length) {
       skip -= c.length;
       continue;
     }
     for (var j = skip; j < c.length; j++) {
-      f32[out++] = c[j] / 32768;
+      f32[out2++] = c[j] / 32768;
     }
     skip = 0;
   }
@@ -118,11 +132,11 @@ function run(fromSec, numClusters) {
   });
 }
 
-function dropBefore(sec) {
+function dropAudioBefore(sec) {
   var target = Math.floor(sec * RATE);
-  while (chunks.length > 0 && droppedSamples + chunks[0].length <= target) {
-    droppedSamples += chunks[0].length;
-    storedSamples -= chunks[0].length;
-    chunks.shift();
+  while (audioChunks.length > 0 && droppedSamples + audioChunks[0].length <= target) {
+    droppedSamples += audioChunks[0].length;
+    storedSamples -= audioChunks[0].length;
+    audioChunks.shift();
   }
 }
