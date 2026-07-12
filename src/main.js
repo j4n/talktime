@@ -60,14 +60,28 @@ $("start").onclick = async () => {
     // DataCloneError when it tries to share its memory with a worker.
     // SharedArrayBuffer additionally requires a secure context, so on
     // http:// (other than localhost) no amount of reloading helps.
-    $("setup-status").textContent = isSecureContext
-      ? "not cross-origin isolated yet (the engine needs SharedArrayBuffer). " +
-        "This should fix itself with one automatic reload on first visit; " +
-        "if it persists, reload the page manually."
-      : "this origin is not a secure context: browsers only allow the " +
+    let hint;
+    if (!isSecureContext) {
+      hint =
+        "this origin is not a secure context: browsers only allow the " +
         "engine (SharedArrayBuffer) and the microphone on https or " +
         "localhost. Use the deployed https page, or tunnel this server " +
         "to localhost (e.g. adb reverse tcp:8517 tcp:8517).";
+    } else if (location.protocol !== "https:") {
+      // localhost over http: the SW deliberately does not register here
+      // (its cache-first behavior would mask edits during dev), so the
+      // isolation headers must come from the server itself
+      hint =
+        "this server does not send the COOP/COEP headers the engine " +
+        "needs. Serve with 'bun serve.js' instead of a plain static " +
+        "server like python http.server.";
+    } else {
+      hint =
+        "not cross-origin isolated yet (the engine needs " +
+        "SharedArrayBuffer). This should fix itself with one automatic " +
+        "reload on first visit; if it persists, reload the page manually.";
+    }
+    $("setup-status").textContent = hint;
     return;
   }
   $("setup-status").textContent = "requesting microphone...";
