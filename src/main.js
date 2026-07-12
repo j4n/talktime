@@ -147,8 +147,16 @@ function tick(s) {
   s.lastTick = now;
   $("elapsed").textContent = fmtTime(s.elapsedSec);
   if (s.updatedAt !== null && s.stats) {
-    const ago = Math.round((now - s.updatedAt) / 1000);
-    $("live-status").textContent = `updated ${ago}s ago`;
+    if (s.segments.length === 0) {
+      // engine runs fine but segmentation finds no speech: silent room,
+      // muted mic, or the wrong input device
+      $("live-status").textContent =
+        "no speech detected yet. Check that the right microphone is " +
+        "selected and not muted.";
+    } else {
+      const ago = Math.round((now - s.updatedAt) / 1000);
+      $("live-status").textContent = `updated ${ago}s ago`;
+    }
   }
 }
 

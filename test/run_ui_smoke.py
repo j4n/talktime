@@ -1,8 +1,12 @@
-"""UI smoke test: fake mic, click Start, watch status/progress transitions.
+"""UI smoke test: fixture WAV as fake mic, full capture pipeline to legend.
 
-Exercises the real app (not the e2e harness page): cross-origin isolation
-check, model download progress bar, and the transition to "listening...".
-Passes when the engine reaches ready with no page errors.
+Exercises the real app (not the e2e harness page, which posts PCM straight
+into the worker): cross-origin isolation check, model download progress
+bar, "listening...", and then the entire mic path (getUserMedia ->
+AudioWorklet downsampler -> worker -> engine -> legend) by feeding
+test/fixtures/two-speakers.wav through Chrome's fake capture device.
+Passes when at least one speaker accumulates talk time with no page
+errors.
 
 Usage (server must be running, same as run_e2e.py):
     /claude/.bun/bin/bun serve.js 8517 &
@@ -20,6 +24,7 @@ CHROMIUM = next(
         "chromium_headless_shell-*/chrome-headless-shell-linux64/chrome-headless-shell"
     )
 )
+FIXTURE = Path(__file__).parent / "fixtures" / "two-speakers.wav"
 
 with sync_playwright() as p:
     browser = p.chromium.launch(
@@ -27,6 +32,7 @@ with sync_playwright() as p:
         args=[
             "--use-fake-ui-for-media-stream",
             "--use-fake-device-for-media-stream",
+            f"--use-file-for-fake-audio-capture={FIXTURE}",
         ],
     )
     ctx = browser.new_context(permissions=["microphone"])
@@ -62,8 +68,27 @@ with sync_playwright() as p:
 
     saw_progress = any(re.search(r"downloading model|starting engine", s) for s in seen)
     print(f"saw progress states: {saw_progress}")
+
+    # phase 2: the fixture is playing through the fake mic; wait until the
+    # legend shows talk time for at least one speaker (first run at ~10s,
+    # this environment processes at RTF > 2)
+    spoke = False
+    deadline = time.time() + 240
+    while ready and time.time() < deadline:
+        spoke = page.evaluate(
+            """[...document.querySelectorAll('#live-legend .item')]
+                 .some(it => it.children[3].textContent !== '0:00')"""
+        )
+        if spoke:
+            legend = page.text_content("#live-legend")
+            print("legend:", " ".join(legend.split()))
+            break
+        time.sleep(2)
+    if ready and not spoke:
+        print("no talk time appeared; status:", page.text_content("#live-status"))
+
     print(f"page errors: {errors or 'none'}")
-    ok = ready and not errors
+    ok = ready and spoke and not errors
     print("SMOKE PASS" if ok else "SMOKE FAIL")
     browser.close()
     sys.exit(0 if ok else 1)
