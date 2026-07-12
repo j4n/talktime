@@ -55,6 +55,21 @@ function setK(v) {
 }
 
 $("start").onclick = async () => {
+  if (!crossOriginIsolated) {
+    // without isolation the pthreads WASM dies with a cryptic
+    // DataCloneError when it tries to share its memory with a worker.
+    // SharedArrayBuffer additionally requires a secure context, so on
+    // http:// (other than localhost) no amount of reloading helps.
+    $("setup-status").textContent = isSecureContext
+      ? "not cross-origin isolated yet (the engine needs SharedArrayBuffer). " +
+        "This should fix itself with one automatic reload on first visit; " +
+        "if it persists, reload the page manually."
+      : "this origin is not a secure context: browsers only allow the " +
+        "engine (SharedArrayBuffer) and the microphone on https or " +
+        "localhost. Use the deployed https page, or tunnel this server " +
+        "to localhost (e.g. adb reverse tcp:8517 tcp:8517).";
+    return;
+  }
   $("setup-status").textContent = "requesting microphone...";
   try {
     await startSession();
@@ -147,8 +162,19 @@ function requestRun(s) {
 }
 
 function onWorkerMessage(s, msg) {
-  if (msg.type === "ready") {
+  if (msg.type === "progress") {
+    const bar = $("load-progress");
+    bar.hidden = false;
+    bar.max = msg.total;
+    bar.value = msg.loaded;
+    $("live-status").textContent =
+      msg.loaded >= msg.total
+        ? "starting engine..."
+        : `downloading model... ${Math.round((msg.loaded / msg.total) * 100)}%` +
+          ` of ${Math.round(msg.total / 1048576)} MB`;
+  } else if (msg.type === "ready") {
     s.ready = true;
+    $("load-progress").hidden = true;
     $("live-status").textContent = "listening... first update in ~10s";
     scheduleRun(s, 10);
   } else if (msg.type === "segments") {
@@ -164,6 +190,7 @@ function onWorkerMessage(s, msg) {
     }
   } else if (msg.type === "error") {
     s.runInFlight = false;
+    $("load-progress").hidden = true;
     $("live-status").textContent = `engine error: ${msg.message}`;
     if (s.ending) finishSession(s);
     else scheduleRun(s);

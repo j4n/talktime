@@ -99,6 +99,7 @@
   .legend .item.speaking { outline: 2px solid var(--accent); }
   .legend .ints { color: var(--text-dim); font-size: 0.85rem; }
   .status { color: var(--text-dim); font-size: 0.85rem; min-height: 1.2em; }
+  #load-progress { width: 100%; height: 6px; accent-color: var(--accent); }
   .banner {
     background: var(--surface);
     border-left: 3px solid var(--danger);
@@ -161,6 +162,7 @@
   </div>
   <div id="live-timeline" hidden></div>
   <div class="legend" id="live-legend"></div>
+  <progress id="load-progress" hidden></progress>
   <p class="status" id="live-status">warming up...</p>
   <div class="row spread">
     <button id="toggle-view">Timeline</button>
@@ -197,10 +199,26 @@
   // headers, so this is https-only.
   if ("serviceWorker" in navigator && location.protocol === "https:") {
     navigator.serviceWorker.register("sw.js").then((reg) => {
-      if (!crossOriginIsolated && !navigator.serviceWorker.controller &&
-          !sessionStorage.getItem("coi-reloaded")) {
+      if (crossOriginIsolated) {
+        // reached isolation; rearm the reload guard for future recoveries
+        sessionStorage.removeItem("coi-reloaded");
+        return;
+      }
+      const reloadOnce = () => {
+        if (sessionStorage.getItem("coi-reloaded")) return;
         sessionStorage.setItem("coi-reloaded", "1");
-        navigator.serviceWorker.ready.then(() => location.reload());
+        location.reload();
+      };
+      if (navigator.serviceWorker.controller || reg.active) {
+        // not isolated although a SW is in place: either a hard reload
+        // (ctrl-F5) bypassed the SW so the page is uncontrolled, or a
+        // stale SW without header injection controls it. A normal reload
+        // goes back through the SW and fixes both.
+        reloadOnce();
+      } else {
+        // true first visit: reload as soon as the fresh SW takes control
+        // (clients.claim() fires controllerchange)
+        navigator.serviceWorker.addEventListener("controllerchange", reloadOnce);
       }
     });
   }

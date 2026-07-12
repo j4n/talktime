@@ -18,12 +18,31 @@ FILES=(
   sherpa-onnx-wasm-main-speaker-diarization.data
 )
 
+# Prettified copy of the glue for debugging: upstream ships it
+# whitespace-minified but not name-mangled, so formatting alone makes it
+# readable. Local-only (public/wasm/ is gitignored).
+prettify() {
+  local glue="$DEST/sherpa-onnx-wasm-main-speaker-diarization.js"
+  local pretty="$DEST/sherpa-onnx-wasm-main-speaker-diarization.pretty.js"
+  if [ ! -f "$pretty" ] || [ "$glue" -nt "$pretty" ]; then
+    # stdin, not a file arg: prettier 3 respects .gitignore by default and
+    # public/wasm/ is ignored, so a file arg is echoed back verbatim
+    if bunx prettier --parser babel < "$glue" > "$pretty" 2>/dev/null; then
+      echo "wrote $pretty (debugging aid, not served)"
+    else
+      rm -f "$pretty"
+      echo "prettier unavailable, skipped pretty glue" >&2
+    fi
+  fi
+}
+
 missing=0
 for f in "${FILES[@]}"; do
   [ -f "$DEST/$f" ] || missing=1
 done
 if [ "$missing" -eq 0 ]; then
   echo "public/wasm already populated, nothing to do"
+  prettify
   exit 0
 fi
 
@@ -39,3 +58,4 @@ for f in "${FILES[@]}"; do
   tar -xjf "$TARBALL" -C "$DEST" --strip-components=2 "./$NAME/$f"
 done
 echo "unpacked ${#FILES[@]} files into public/wasm/"
+prettify

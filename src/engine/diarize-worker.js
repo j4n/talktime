@@ -11,6 +11,7 @@
 //   {type:"reset"}                      discard all audio
 // Protocol (out):
 //   {type:"ready", sampleRate}
+//   {type:"progress", loaded, total}    model .data download, bytes
 //   {type:"segments", segments, fromSec, totalSec, runMs}  absolute seconds
 //   {type:"error", message}
 //
@@ -59,6 +60,12 @@ function initEngine(k, wasmBase) {
     // (this file), so the pthreads would load diarize-worker.js and never
     // start, deadlocking engine init. Point them at the real glue script.
     mainScriptUrlOrBlob: wasmBase + "sherpa-onnx-wasm-main-speaker-diarization.js",
+    // the glue's file packager reports .data download progress here as
+    // "Downloading data... (loaded/total)"; other status texts are ignored
+    setStatus: function (text) {
+      var m = /\((\d+)\/(\d+)\)/.exec(text);
+      if (m) postMessage({ type: "progress", loaded: +m[1], total: +m[2] });
+    },
     onRuntimeInitialized: function () {
       // re-fires when blocking pthread spawns re-enter run(); ignore
       if (engine) return;
